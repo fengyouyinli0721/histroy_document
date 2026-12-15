@@ -27,8 +27,8 @@ def notify_many(items) -> bytes:
 class StoreTests(unittest.TestCase):
     def test_ttl_expires_at_twenty_minutes(self):
         store = EventStore()
-        event = DeleteEvent(r'C:\sandbox\gone.txt', datetime.now(timezone.utc))
-        self.assertTrue(store.add(event, now_monotonic=100.0))
+        event = DeleteEvent(r'C:\sandbox\gone.txt', datetime.now(timezone.utc), observed_at_monotonic=100.0)
+        self.assertTrue(store.add(event, now_monotonic=109.0))
         self.assertEqual(store.count, 1)
         self.assertEqual(len(store.records(now_monotonic=100.0 + TTL_SECONDS - 0.01)), 1)
         self.assertEqual(len(store.records(now_monotonic=100.0 + TTL_SECONDS)), 0)

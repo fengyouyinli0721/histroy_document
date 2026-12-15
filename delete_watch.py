@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import os
@@ -20,6 +20,7 @@ MAX_EVENT_PATH_CHARS = 32760
 class DeleteEvent:
     path: str
     occurred_at: datetime
+    observed_at_monotonic: float = field(default_factory=time.monotonic)
 
 @dataclass
 class _StoredRecord:
@@ -57,7 +58,7 @@ class EventStore:
         estimate = len(event.path.encode('utf-16-le', errors='surrogatepass')) + 256
         if len(self._records) >= self.max_records or self._bytes + estimate > self.max_bytes:
             return False
-        self._records.append(_StoredRecord(event.path, event.occurred_at, now + TTL_SECONDS, estimate))
+        self._records.append(_StoredRecord(event.path, event.occurred_at, event.observed_at_monotonic + TTL_SECONDS, estimate))
         self._bytes += estimate
         return True
 
@@ -89,6 +90,7 @@ def parse_notify_buffer(data: bytes, root: str) -> tuple[list[DeleteEvent], bool
     offset = 0
     malformed = False
     now = datetime.now(timezone.utc)
+    observed = time.monotonic()
     while offset < len(data):
         if len(data) - offset < 12:
             malformed = True
@@ -111,7 +113,7 @@ def parse_notify_buffer(data: bytes, root: str) -> tuple[list[DeleteEvent], bool
             break
         if action == FILE_ACTION_REMOVED and relative and len(relative) <= MAX_EVENT_PATH_CHARS:
             # The OS notification does not reliably identify file versus directory.
-            events.append(DeleteEvent(os.path.join(root, relative), now))
+            events.append(DeleteEvent(os.path.join(root, relative), now, observed))
         if next_offset == 0:
             break
 
