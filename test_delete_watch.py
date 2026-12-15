@@ -2,6 +2,7 @@ import os
 import struct
 import threading
 import time
+import uuid
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from delete_watch import (
     WindowsDirectoryWatcher, parse_notify_buffer,
 )
 from app import App, run_command, set_autostart
+from single_instance import SingleInstance
 
 def notify_many(items) -> bytes:
     records = []
@@ -185,5 +187,78 @@ class RestartStateTests(unittest.TestCase):
         self.assertEqual(app.persistent_warning, '')
         self.assertEqual(app.status.value, '正在监听所选目录。')
         self.assertEqual(app.ack_button.state, 'disabled')
+
+
+class KeyboardControlTests(unittest.TestCase):
+    class FakeListbox:
+        def __init__(self, size, selection=()):
+            self._size = size
+            self._selection = tuple(selection)
+            self.active = None
+            self.visible = None
+            self.focused = False
+
+        def size(self):
+            return self._size
+
+        def curselection(self):
+            return self._selection
+
+        def selection_clear(self, _first, _last):
+            self._selection = ()
+
+        def selection_set(self, index):
+            self._selection = (index,)
+
+        def activate(self, index):
+            self.active = index
+
+        def see(self, index):
+            self.visible = index
+
+        def focus_set(self):
+            self.focused = True
+
+    def test_arrow_navigation_changes_selection_without_reordering(self):
+        app = object.__new__(App)
+        app.dir_list = self.FakeListbox(3, (1,))
+        result = app._navigate_directory(1)
+        self.assertEqual(result, 'break')
+        self.assertEqual(app.dir_list.curselection(), (2,))
+        self.assertTrue(app.dir_list.focused)
+
+    def test_move_button_changes_only_list_order(self):
+        app = object.__new__(App)
+        app.settings = {'directories': ['A', 'B', 'C']}
+        app.dir_list = self.FakeListbox(3, (0,))
+        refreshed = []
+        saved = []
+        app._refresh_directory_list = lambda index: refreshed.append(index)
+        app._save = lambda: saved.append(True) or True
+        result = app._move_directory(1)
+        self.assertEqual(result, 'break')
+        self.assertEqual(app.settings['directories'], ['B', 'A', 'C'])
+        self.assertEqual(set(app.settings['directories']), {'A', 'B', 'C'})
+        self.assertEqual(refreshed, [1])
+        self.assertEqual(saved, [True])
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows named mutex')
+class SingleInstanceTests(unittest.TestCase):
+    def test_second_instance_is_detected_and_mutex_releases(self):
+        name = rf'Local\ShortDeleteHistory.Test.{uuid.uuid4().hex}'
+        first = SingleInstance(name)
+        second = SingleInstance(name)
+        self.assertTrue(first.is_primary)
+        self.assertFalse(second.is_primary)
+        second.close()
+        first.close()
+        third = SingleInstance(name)
+        try:
+            self.assertTrue(third.is_primary)
+        finally:
+            third.close()
+
+
 if __name__ == '__main__':
     unittest.main()
