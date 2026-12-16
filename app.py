@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from single_instance import SingleInstance
+from recycle_restore import restore_from_recycle_bin
 
 from delete_watch import (
     DeleteEvent, EventStore, MAX_WATCHED_DIRECTORIES, TTL_SECONDS, WatchManager,
@@ -84,6 +85,12 @@ class App:
         self._restart_pending = False
         self.persistent_warning = ''
         self._rows: dict[str, object] = {}
+        self.restore_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=1)
+        self.restore_in_progress = False
+        self.search_var = tk.StringVar(master=root)
+        self.extension_var = tk.StringVar(master=root, value='全部后缀 (0)')
+        self._selected_extension: str | None = None
+        self._extension_filter_map: dict[str, str | None] = {}
         self._build_ui()
         if self.first_run:
             try:
@@ -200,11 +207,27 @@ class App:
         ttk.Label(right, text='观察到的删除项', style='CardTitle.TLabel').pack(anchor='w')
         ttk.Label(right, text='系统通知可能漏记；目录删除也会显示为“删除项”。',
                   style='Hint.TLabel').pack(anchor='w', pady=(3, 9))
-        cols = ('name', 'path', 'time', 'expires')
+        filters = ttk.Frame(right, style='Card.TFrame')
+        filters.pack(fill='x', pady=(0, 9))
+        ttk.Label(filters, text='搜索', style='Hint.TLabel').pack(side='left', padx=(0, 6))
+        self.search_entry = ttk.Entry(filters, textvariable=self.search_var)
+        self.search_entry.pack(side='left', fill='x', expand=True)
+        self.search_entry.bind('<Escape>', self._clear_search)
+        ttk.Label(filters, text='后缀分类', style='Hint.TLabel').pack(side='left', padx=(12, 6))
+        self.extension_filter = ttk.Combobox(
+            filters, textvariable=self.extension_var, state='readonly', width=14,
+            values=('全部后缀',))
+        self.extension_filter.pack(side='left')
+        self.clear_filters_button = ttk.Button(
+            filters, text='清空筛选', command=self._clear_filters)
+        self.clear_filters_button.pack(side='left', padx=(6, 0))
+
+        cols = ('name', 'extension', 'path', 'time', 'expires')
         table_frame = ttk.Frame(right, style='Card.TFrame')
         table_frame.pack(fill='both', expand=True)
         self.table = ttk.Treeview(table_frame, columns=cols, show='headings', height=15, selectmode='browse')
-        for key, label, width in [('name', '名称', 140), ('path', '原路径', 240),
+        for key, label, width in [('name', '名称', 140), ('extension', '后缀分类', 100),
+                                  ('path', '原路径', 240),
                                   ('time', '删除时间', 156), ('expires', '剩余时间', 85)]:
             self.table.heading(key, text=label)
             self.table.column(key, width=width, minwidth=80, stretch=(key == 'path'), anchor='w')
@@ -219,6 +242,12 @@ class App:
         table_frame.columnconfigure(0, weight=1)
         self.table.bind('<Up>', lambda event: self._navigate_records(-1))
         self.table.bind('<Down>', lambda event: self._navigate_records(1))
+        self.table.bind('<<TreeviewSelect>>', self._sync_restore_button)
+
+        self.search_var.trace_add('write', self._on_record_filter_changed)
+        self.extension_filter.bind('<<ComboboxSelected>>', self._on_extension_selected)
+        self.root.bind_all('<Control-f>', self._on_search_shortcut)
+        self.root.bind_all('<Control-F>', self._on_search_shortcut)
 
         footer = ttk.Frame(shell, style='App.TFrame')
         footer.pack(fill='x', pady=(12, 0))
@@ -228,9 +257,12 @@ class App:
         self.ack_button = ttk.Button(footer, text='我知道了', command=self._acknowledge_warning,
                                      state='disabled')
         self.ack_button.pack(side='right', padx=(6, 0))
+        self.restore_button = ttk.Button(
+            footer, text='从回收站恢复所选', command=self._restore_selected, state='disabled')
+        self.restore_button.pack(side='right', padx=(0, 6))
         ttk.Button(footer, text='保存设置', style='Accent.TButton',
                    command=self._save_current_settings).pack(side='right')
-        ttk.Label(shell, text='Ctrl+S 保存设置 · 删除记录不写入磁盘 · 关闭软件或重启后记录立即清空。',
+        ttk.Label(shell, text='Ctrl+F 搜索 · Esc 清除搜索 · Ctrl+S 保存设置 · 删除记录不写入磁盘 · 关闭软件或重启后记录立即清空。',
                   style='Sub.TLabel').pack(anchor='w', pady=(8, 0))
         self.root.bind_all('<Control-s>', self._on_save_shortcut)
         self.root.bind_all('<Control-S>', self._on_save_shortcut)
@@ -239,6 +271,156 @@ class App:
     def _on_save_shortcut(self, _event=None):
         self._save_current_settings()
         return 'break'
+
+    def _on_search_shortcut(self, _event=None):
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, tk.END)
+        return 'break'
+
+    def _clear_search(self, _event=None):
+        self.search_var.set('')
+        self.table.focus_set()
+        return 'break'
+
+    def _clear_filters(self):
+        self._selected_extension = None
+        self.search_var.set('')  # The trace refreshes both controls and the rows.
+
+    @staticmethod
+    def _record_name(path: str) -> str:
+        return os.path.basename(path.rstrip('\\/')) or path
+
+    @classmethod
+    def _record_extension(cls, path: str) -> str:
+        # Notifications cannot distinguish directories; classify by the final
+        # component only, without querying an already deleted filesystem item.
+        return Path(cls._record_name(path)).suffix.casefold() or '无后缀'
+
+    def _on_record_filter_changed(self, *_args):
+        if not self._closing:
+            self._render_records(self.store.records())
+
+    def _on_extension_selected(self, _event=None):
+        self._selected_extension = self._extension_filter_map.get(self.extension_var.get())
+        self._render_records(self.store.records())
+
+    def _render_records(self, records):
+        live_ids = {str(id(record)) for record in records}
+        for iid in list(self._rows):
+            if iid not in live_ids:
+                if self.table.exists(iid):
+                    self.table.delete(iid)
+                del self._rows[iid]
+
+        counts: dict[str, int] = {}
+        for record in records:
+            extension = self._record_extension(record.path)
+            counts[extension] = counts.get(extension, 0) + 1
+        if self._selected_extension is not None:
+            counts.setdefault(self._selected_extension, 0)
+        labels = {f'全部后缀 ({len(records)})': None}
+        labels.update({f'{extension} ({count})': extension
+                       for extension, count in sorted(counts.items())})
+        self._extension_filter_map = labels
+        self.extension_filter.configure(values=tuple(labels))
+        selected_label = next((label for label, extension in labels.items()
+                               if extension == self._selected_extension), '全部后缀')
+        self.extension_var.set(selected_label)
+        chosen_extension = self._selected_extension
+        query = self.search_var.get().strip().casefold()
+        now = time.monotonic()
+        visible_ids = set()
+        visible_order = []
+        for record in records:
+            iid = str(id(record))
+            self._rows[iid] = record  # Pin live records while filters hide them.
+            name = self._record_name(record.path)
+            extension = self._record_extension(record.path)
+            if chosen_extension is not None and extension != chosen_extension:
+                continue
+            if query and query not in record.path.casefold():
+                continue
+            visible_ids.add(iid)
+            visible_order.append(iid)
+            if not self.table.exists(iid):
+                self.table.insert('', 'end', iid=iid, values=(
+                    name, extension, record.path,
+                    record.occurred_at.astimezone().strftime('%Y-%m-%d %H:%M:%S'), ''))
+            remaining = max(0, int(record.expires_at_monotonic - now + 0.999))
+            self.table.set(iid, 'expires', f'{remaining // 60:02d}:{remaining % 60:02d}')
+        for iid in self.table.get_children():
+            if iid not in visible_ids:
+                self.table.delete(iid)
+        # Reorder only when the visible set changes; repeated 500 ms timer
+        # ticks should not move every row or disturb keyboard selection.
+        if self.table.get_children() != tuple(visible_order):
+            for position, iid in enumerate(visible_order):
+                self.table.move(iid, '', position)
+        self._sync_restore_button()
+
+    def _sync_restore_button(self, _event=None):
+        if not hasattr(self, 'restore_button'):
+            return
+        selected = self.table.selection()
+        record = self._rows.get(selected[0]) if selected else None
+        can_restore = (record is not None and
+                       record.expires_at_monotonic > time.monotonic() and
+                       not self.restore_in_progress)
+        self.restore_button.configure(state='normal' if can_restore else 'disabled')
+
+    def _restore_selected(self):
+        selected = self.table.selection()
+        if not selected:
+            self.status.set('请先选择一条删除记录。')
+            return 'break'
+        iid = selected[0]
+        record = self._rows.get(iid)
+        if record is None or record.expires_at_monotonic <= time.monotonic():
+            self.status.set('这条记录已过期；请从列表中重新选择。')
+            self._render_records(self.store.records())
+            return 'break'
+        if self.restore_in_progress:
+            return 'break'
+
+        self.restore_in_progress = True
+        self._sync_restore_button()
+        self.status.set('正在检查 Windows 回收站；匹配时将还原到原位置……')
+
+        def restore_worker(path: str, row_id: str):
+            try:
+                result = restore_from_recycle_bin(path)
+            except Exception:
+                result = 'error'
+            try:
+                self.restore_queue.put_nowait((row_id, result))
+            except queue.Full:
+                pass
+
+        threading.Thread(target=restore_worker, args=(record.path, iid),
+                         name='recycle-restore', daemon=True).start()
+        return 'break'
+
+    def _drain_restore_result(self):
+        try:
+            _row_id, result = self.restore_queue.get_nowait()
+        except queue.Empty:
+            return
+        self.restore_in_progress = False
+        messages = {
+            'restored': '已从 Windows 回收站还原到原位置。',
+            'started': 'Windows 已发起还原，请检查原位置。',
+            'not_found': '回收站中没有该项目；永久删除的文件无法由记录重建。',
+            'already_exists': '原位置已有同名项目；为避免覆盖，本次没有还原。',
+            'ambiguous': '回收站中有多个相同原路径版本；为避免选错，请在资源管理器中手动选择。',
+            'unavailable': '当前无法通过 Windows 回收站还原。',
+            'invalid_path': '原路径无效，已取消还原。',
+            'error': '调用 Windows 回收站失败；请检查原位置和回收站。',
+        }
+        message = messages.get(result, messages['error'])
+        if self.persistent_warning:
+            message = f'{message} {self.persistent_warning}'
+        self.status.set(message)
+        self._sync_restore_button()
 
     def _save_current_settings(self):
         self.settings['autostart'] = self.autostart_var.get()
@@ -429,23 +611,7 @@ class App:
         # Render one live snapshot after draining the queue. An old queued event
         # may already have expired, so never assume add() leaves a visible row.
         records = self.store.records()
-        live_ids = {str(id(record)) for record in records}
-        for iid in list(self._rows):
-            if iid not in live_ids:
-                if self.table.exists(iid):
-                    self.table.delete(iid)
-                del self._rows[iid]
-        now = time.monotonic()
-        for record in records:
-            iid = str(id(record))
-            if iid not in self._rows:
-                name = os.path.basename(record.path.rstrip('\\/')) or record.path
-                self.table.insert('', 'end', iid=iid, values=(
-                    name, record.path, record.occurred_at.astimezone().strftime('%Y-%m-%d %H:%M:%S'), ''))
-                # Keep the object alive until its old row is removed, avoiding id reuse.
-                self._rows[iid] = record
-            remaining = max(0, int(record.expires_at_monotonic - now + 0.999))
-            self.table.set(iid, 'expires', f'{remaining // 60:02d}:{remaining % 60:02d}')
+        self._render_records(records)
         if self.paused_for_capacity and self.store.has_room:
             self.paused_for_capacity = False
             self._restart_watchers()
@@ -454,6 +620,7 @@ class App:
             self._restart_watchers()
         if self.persistent_warning:
             self.status.set(self.persistent_warning)
+        self._drain_restore_result()
         self.root.after(POLL_MS, self._tick)
 
     def close(self):
